@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from models import (
     ALL_QUESTIONS,
     ExtractedAnswers,
@@ -26,6 +28,158 @@ def extract_answers(user_text: str) -> ExtractedAnswers:
         user=extraction_user_prompt(user_text),
         schema=ExtractedAnswers,
     )
+
+
+def offline_extract(user_text: str) -> ExtractedAnswers:
+    """Best-effort keyword/regex extraction for offline mode (no API)."""
+    text = (user_text or "").strip()
+    data: dict[str, str | None] = {key: None for key in ALL_QUESTIONS}
+    if not text:
+        return ExtractedAnswers()
+
+    data["process_or_task"] = text[:500]
+
+    hours = re.search(
+        r"(?:~|about\s+|approx(?:imately)?\s+)?(\d+(?:\.\d+)?)\s*hours?"
+        r"\s+per\s+(?:person|analyst|user|employee|agent|fte)",
+        text,
+        re.I,
+    )
+    if hours:
+        data["time_hours_per_person_per_week"] = hours.group(1)
+
+    people = re.search(
+        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+        r"\s+(?:AP\s+)?(?:analysts|people|users|employees|agents|staff|associates)\b",
+        text,
+        re.I,
+    )
+    if people:
+        raw = people.group(1)
+        word_numbers = {
+            "one": "1",
+            "two": "2",
+            "three": "3",
+            "four": "4",
+            "five": "5",
+            "six": "6",
+            "seven": "7",
+            "eight": "8",
+            "nine": "9",
+            "ten": "10",
+            "eleven": "11",
+            "twelve": "12",
+        }
+        data["people_count"] = word_numbers.get(raw.lower(), raw)
+
+    for word in (
+        "daily",
+        "weekly",
+        "monthly",
+        "hourly",
+        "per customer",
+        "per transaction",
+    ):
+        if re.search(rf"\b{re.escape(word)}\b", text, re.I):
+            data["frequency"] = word
+            break
+
+    systems: list[str] = []
+    for name in (
+        "SharePoint",
+        "Dataverse",
+        "Power BI",
+        "Power Automate",
+        "Salesforce",
+        "ServiceNow",
+        "Excel",
+        "email",
+        "SAP",
+        "API",
+    ):
+        if re.search(rf"\b{re.escape(name)}\b", text, re.I):
+            systems.append(name)
+    if systems:
+        joined = ", ".join(dict.fromkeys(systems))
+        data["data_or_systems"] = joined
+        data["integrations_required"] = joined
+
+    outcomes: list[str] = []
+    if re.search(r"fewer errors|less errors|error reduction", text, re.I):
+        outcomes.append("fewer errors")
+    faster = re.search(r"faster\s+\w+", text, re.I)
+    if faster:
+        outcomes.append(faster.group(0).lower())
+    if re.search(r"time back|save time|time saved", text, re.I):
+        outcomes.append("time back")
+    if outcomes:
+        data["outcome_for_roles"] = ", ".join(dict.fromkeys(outcomes))
+
+    if re.search(
+        r"leadership is supportive|executive support|leadership support",
+        text,
+        re.I,
+    ):
+        data["leadership_support"] = "yes — leadership supportive"
+
+    owner = re.search(
+        r"(?:owner|sponsor)\s+(?:is|:\s*)\s*(.+?)(?:\.|$)",
+        text,
+        re.I,
+    )
+    if owner:
+        data["owner_or_sponsor"] = owner.group(1).strip()
+
+    timeline = re.search(
+        r"(?:timeline|urgency|deadline)\s+(?:is|:\s*)\s*(.+?)(?:\.|$)",
+        text,
+        re.I,
+    )
+    if timeline:
+        data["timeline_or_urgency"] = timeline.group(1).strip()
+    elif re.search(r"\bthis quarter\b|\bby\s+Q[1-4]\b|\burgent\b", text, re.I):
+        hit = re.search(r"this quarter|by\s+Q[1-4]|urgent", text, re.I)
+        if hit:
+            data["timeline_or_urgency"] = hit.group(0)
+
+    blockers = re.search(
+        r"(?:no known technical blockers|no technical blockers|technical blockers?\s*:\s*(.+?))(?:\.|$)",
+        text,
+        re.I,
+    )
+    if blockers:
+        data["technical_blockers"] = (
+            blockers.group(1).strip()
+            if blockers.lastindex
+            else "none known"
+        )
+
+    return ExtractedAnswers.model_validate(data)
+
+
+def offline_merge_reply(
+    existing: ExtractedAnswers,
+    user_reply: str,
+) -> ExtractedAnswers:
+    """Merge a free-text follow-up reply without calling an LLM."""
+    reply = (user_reply or "").strip()
+    if not reply:
+        return existing
+
+    patch = offline_extract(reply)
+    # Avoid replacing a richer process summary with the short follow-up blob.
+    if existing.process_or_task and patch.process_or_task == reply[:500]:
+        patch = patch.model_copy(update={"process_or_task": None})
+
+    merged = existing.merge(patch)
+    # If nothing structured was found, stash the reply into the first gap.
+    if merged.model_dump() == existing.model_dump():
+        data = existing.model_dump()
+        for key in existing.missing_keys():
+            data[key] = reply
+            break
+        merged = ExtractedAnswers.model_validate(data)
+    return merged
 
 
 def generate_followups(answers: ExtractedAnswers) -> FollowUpBatch:
