@@ -100,7 +100,7 @@ Then open the URL Streamlit prints (usually `http://localhost:8501`).
 
 ### Offline smoke path (no API key)
 
-In the sidebar, enable **Use offline heuristic scorer (no API)**. Extraction will only stash a short process summary; you can fill answers in the editor and score with the deterministic heuristic. Full LLM extraction/follow-ups still need a real key.
+In the sidebar, enable **Use offline heuristic scorer (no API)**. Extraction uses lightweight keyword/regex heuristics (hours, headcount, frequency, named systems, outcomes, leadership cues) plus the process summary; you can correct answers in the editor and score with the deterministic heuristic. Full LLM extraction/follow-ups still need a real key.
 
 ## Scoring output
 
