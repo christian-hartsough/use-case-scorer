@@ -55,15 +55,18 @@ def heuristic_score(answers: ExtractedAnswers) -> UseCaseScore:
 
     def category_score(keys: list[str], label: str) -> CategoryScore:
         filled = [k for k in keys if getattr(answers, k) not in (None, "")]
+        filled_set = set(filled)
         ratio = len(filled) / len(keys) if keys else 0.0
         base = 1 + round(ratio * 4)  # 1..5
         citations = [
             f"{ALL_QUESTIONS[k]}: {getattr(answers, k)}"
             for k in filled
-        ] or ["not provided"]
-        missing = [k for k in keys if k not in {f for f in filled}]
-        for k in missing:
-            citations.append(f"{ALL_QUESTIONS[k]}: not provided")
+        ]
+        for k in keys:
+            if k not in filled_set:
+                citations.append(f"{ALL_QUESTIONS[k]}: not provided")
+        if not citations:
+            citations = ["not provided"]
         reasoning = (
             f"{label}: {len(filled)}/{len(keys)} fields provided. "
             "Heuristic score for offline testing only."

@@ -15,6 +15,8 @@ from extractor import (
     extract_answers,
     generate_followups,
     merge_user_reply,
+    offline_extract,
+    offline_merge_reply,
 )
 from llm import LLMError, provider_status
 from models import (
@@ -60,6 +62,11 @@ def init_state() -> None:
 def reset_conversation() -> None:
     for key, value in DEFAULTS.items():
         st.session_state[key] = value if key != "answers" else None
+    st.session_state.pop("_pending_editor_sync", None)
+    st.session_state.pop("_clear_followup_reply", None)
+    for key in ALL_QUESTIONS:
+        st.session_state.pop(f"edit_{key}", None)
+    st.session_state.pop("followup_reply", None)
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +80,24 @@ def answers() -> ExtractedAnswers:
         current = ExtractedAnswers()
         st.session_state.answers = current
     return current
+
+
+def sync_editor_widgets(a: ExtractedAnswers) -> None:
+    """Write answer values into edit_* widget keys (must run before widgets)."""
+    for key in ALL_QUESTIONS:
+        st.session_state[f"edit_{key}"] = getattr(a, key) or ""
+
+
+def queue_editor_sync(a: ExtractedAnswers) -> None:
+    """Defer editor sync to the next run, before widgets are instantiated."""
+    st.session_state["_pending_editor_sync"] = a.model_dump()
+
+
+def apply_pending_editor_sync() -> None:
+    pending = st.session_state.pop("_pending_editor_sync", None)
+    if pending is None:
+        return
+    sync_editor_widgets(ExtractedAnswers.model_validate(pending))
 
 
 def completeness_banner() -> None:
@@ -96,7 +121,7 @@ def render_provider_sidebar() -> None:
     st.session_state.use_heuristic = st.sidebar.checkbox(
         "Use offline heuristic scorer (no API)",
         value=st.session_state.use_heuristic,
-        help="Useful for local smoke tests without API keys. Extraction/follow-ups still need an API unless you paste answers manually.",
+        help="Uses keyword/regex extraction and a deterministic scorer — no API key required.",
     )
     if st.sidebar.button("Start over", use_container_width=True):
         reset_conversation()
@@ -109,13 +134,23 @@ def answered_missing_counts(a: ExtractedAnswers) -> tuple[int, int, float]:
     return answered, total - answered, a.completeness_ratio()
 
 
-def render_completeness_meter(a: ExtractedAnswers) -> None:
+def render_completeness_meter(
+    a: ExtractedAnswers,
+    *,
+    allow_score_anyway: bool = True,
+) -> None:
     answered, missing, ratio = answered_missing_counts(a)
     st.progress(ratio, text=f"Completeness: {answered}/{answered + missing} fields answered")
     if missing:
-        st.caption(
-            f"{missing} question(s) still open — you can answer them or click **Score anyway**."
-        )
+        if allow_score_anyway:
+            st.caption(
+                f"{missing} question(s) still open — you can answer them or click **Score anyway**."
+            )
+        else:
+            st.caption(
+                f"{missing} question(s) were open at scoring time. "
+                "Refine answers to improve accuracy."
+            )
 
 
 def render_answers_editor(a: ExtractedAnswers) -> ExtractedAnswers:
@@ -126,11 +161,14 @@ def render_answers_editor(a: ExtractedAnswers) -> ExtractedAnswers:
     for category, questions in CATEGORY_QUESTIONS.items():
         with st.expander(category.title(), expanded=(category == "value")):
             for key, question in questions.items():
-                current = getattr(a, key) or ""
+                widget_key = f"edit_{key}"
+                # Prefer session_state (kept in sync after programmatic merges).
+                # Seed once so we never pass value= alongside an existing key.
+                if widget_key not in st.session_state:
+                    st.session_state[widget_key] = getattr(a, key) or ""
                 edits[key] = st.text_area(
                     question,
-                    value=current,
-                    key=f"edit_{key}",
+                    key=widget_key,
                     height=68,
                 )
     return apply_manual_edits(a, edits)
@@ -216,11 +254,12 @@ def stage_describe() -> None:
         try:
             with st.spinner("Extracting answers from your description…"):
                 if st.session_state.use_heuristic:
-                    # Offline path: leave answers empty for manual fill / score
-                    extracted = ExtractedAnswers(process_or_task=text.strip()[:500])
+                    extracted = offline_extract(text)
                 else:
                     extracted = extract_answers(text)
             st.session_state.answers = extracted
+            # Safe here: edit_* widgets are not mounted on the describe stage.
+            sync_editor_widgets(extracted)
             st.session_state.messages = [
                 {"role": "user", "content": text},
                 {
@@ -261,6 +300,9 @@ def stage_describe() -> None:
 
 
 def stage_followup() -> None:
+    apply_pending_editor_sync()
+    if st.session_state.pop("_clear_followup_reply", False):
+        st.session_state.followup_reply = ""
     st.title("Follow-up questions")
     completeness_banner()
     a = answers()
@@ -280,6 +322,9 @@ def stage_followup() -> None:
         placeholder="Address as many of the open questions as you can…",
         key="followup_reply",
     )
+    st.caption(
+        "Free-text replies are applied when you click **Submit answers** or **Score anyway**."
+    )
 
     updated = render_answers_editor(a)
     st.session_state.answers = updated
@@ -293,27 +338,23 @@ def stage_followup() -> None:
         st.session_state.stage = "describe"
         st.rerun()
 
+    def _merge_followup_reply(base: ExtractedAnswers, text: str) -> ExtractedAnswers:
+        if not (text or "").strip():
+            return base
+        if st.session_state.use_heuristic:
+            return offline_merge_reply(base, text)
+        return merge_user_reply(
+            base,
+            text,
+            target_keys=st.session_state.pending_keys or None,
+        )
+
     if submit_followups:
         try:
             with st.spinner("Updating extracted answers…"):
-                if (reply or "").strip():
-                    if st.session_state.use_heuristic:
-                        # Simple offline merge: stash reply into first missing field
-                        data = updated.model_dump()
-                        for key in updated.missing_keys():
-                            if data.get(key) in (None, ""):
-                                data[key] = reply.strip()
-                                break
-                        merged = ExtractedAnswers.model_validate(data)
-                    else:
-                        merged = merge_user_reply(
-                            updated,
-                            reply,
-                            target_keys=st.session_state.pending_keys or None,
-                        )
-                else:
-                    merged = updated
+                merged = _merge_followup_reply(updated, reply)
             st.session_state.answers = merged
+            queue_editor_sync(merged)
             st.session_state.messages.append({"role": "user", "content": reply or "(edits only)"})
             if st.session_state.use_heuristic:
                 missing = merged.missing_keys()
@@ -327,7 +368,7 @@ def stage_followup() -> None:
                     batch = generate_followups(merged)
                 st.session_state.followups = [q.model_dump() for q in batch.questions]
                 st.session_state.pending_keys = [q.key for q in batch.questions]
-            st.success("Answers updated.")
+            st.session_state["_clear_followup_reply"] = True
             st.rerun()
         except LLMError as exc:
             st.error(str(exc))
@@ -337,10 +378,12 @@ def stage_followup() -> None:
 
     if score_anyway:
         try:
-            # Persist editor changes first
-            st.session_state.answers = updated
+            # Persist editor changes and any typed follow-up reply first
+            scored_answers = _merge_followup_reply(updated, reply)
+            st.session_state.answers = scored_answers
+            queue_editor_sync(scored_answers)
             with st.spinner("Scoring…"):
-                st.session_state.score = run_score(updated)
+                st.session_state.score = run_score(scored_answers)
             st.session_state.stage = "results"
             st.rerun()
         except LLMError as exc:
@@ -354,7 +397,7 @@ def stage_results() -> None:
     st.title("Use-case score")
     completeness_banner()
     a = answers()
-    render_completeness_meter(a)
+    render_completeness_meter(a, allow_score_anyway=False)
 
     score = st.session_state.score
     if score is None:
