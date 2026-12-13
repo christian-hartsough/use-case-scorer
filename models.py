@@ -166,6 +166,15 @@ class CategoryScore(BaseModel):
         default_factory=list,
         description="Quotes or paraphrases from user input that support the score; use 'not provided' when missing",
     )
+    confidence: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Fraction of category questions answered (0–1). "
+            "Set by the offline heuristic scorer; optional for LLM scores."
+        ),
+    )
 
     @field_validator("score")
     @classmethod

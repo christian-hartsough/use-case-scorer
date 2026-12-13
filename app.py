@@ -100,8 +100,33 @@ def apply_pending_editor_sync() -> None:
     sync_editor_widgets(ExtractedAnswers.model_validate(pending))
 
 
+OFFLINE_BANNER = (
+    "Offline estimate: keyword-based, not AI. Add an API key for a full analysis."
+)
+OFFLINE_EXPLAINER = (
+    "Offline mode scans your text for fixed phrases (hours, headcount, systems, "
+    "sensitive data, compliance, savings, process clarity, skills/tools, and more), "
+    "then scores each category by blending how many questions were answered with "
+    "quality signals in those answers. Risk is scored so higher = safer. "
+    "Edit any extracted field below and re-score — keyword extraction is a starting "
+    "point, not a final answer."
+)
+
+
 def completeness_banner() -> None:
     st.info(COMPLETENESS_NOTE)
+
+
+def offline_mode_active() -> bool:
+    return bool(st.session_state.use_heuristic)
+
+
+def render_offline_banner() -> None:
+    if not offline_mode_active():
+        return
+    st.warning(OFFLINE_BANNER)
+    with st.expander("How offline mode works", expanded=False):
+        st.write(OFFLINE_EXPLAINER)
 
 
 def render_provider_sidebar() -> None:
@@ -123,6 +148,11 @@ def render_provider_sidebar() -> None:
         value=st.session_state.use_heuristic,
         help="Uses keyword/regex extraction and a deterministic scorer — no API key required.",
     )
+    if st.session_state.use_heuristic:
+        st.sidebar.caption(
+            "Offline: keyword-based estimate (not AI). "
+            "Edit extracted answers, then score or re-score."
+        )
     if st.sidebar.button("Start over", use_container_width=True):
         reset_conversation()
         st.rerun()
@@ -156,7 +186,13 @@ def render_completeness_meter(
 def render_answers_editor(a: ExtractedAnswers) -> ExtractedAnswers:
     """Show extracted answers for correction; return updated model."""
     st.subheader("Extracted answers")
-    st.caption("Review and correct anything the agent got wrong before scoring.")
+    if offline_mode_active():
+        st.info(
+            "Offline extraction is keyword-based — **edit any field below**, then "
+            "click **Score anyway** or **Score again** to re-score with your corrections."
+        )
+    else:
+        st.caption("Review and correct anything the agent got wrong before scoring.")
     edits: dict[str, str] = {}
     for category, questions in CATEGORY_QUESTIONS.items():
         with st.expander(category.title(), expanded=(category == "value")):
@@ -180,8 +216,19 @@ def run_score(a: ExtractedAnswers) -> UseCaseScore:
     return score_use_case(a, free_text=st.session_state.free_text or None)
 
 
+def _category_confidence(cat) -> float | None:
+    if cat.confidence is not None:
+        return float(cat.confidence)
+    return None
+
+
 def render_score(score: UseCaseScore) -> None:
     st.subheader("Score results")
+    if offline_mode_active():
+        st.caption(
+            "Offline estimate — keyword-based scoring with per-category confidence "
+            "from how many questions were answered."
+        )
     c1, c2, c3 = st.columns(3)
     c1.metric("Overall priority", f"{score.overall_priority:.2f} / 5")
     c2.metric("Recommendation", score.recommendation)
@@ -207,6 +254,9 @@ def render_score(score: UseCaseScore) -> None:
         with col:
             st.markdown(f"**{name}**")
             st.markdown(f"### {cat.score} / 5")
+            conf = _category_confidence(cat)
+            if conf is not None:
+                st.progress(conf, text=f"Confidence {conf:.0%} (fields answered)")
             st.write(cat.reasoning)
             if cat.cited_support:
                 st.markdown("Cited support:")
@@ -223,12 +273,18 @@ def render_score(score: UseCaseScore) -> None:
 
 def stage_describe() -> None:
     st.title("Use-Case Scorer")
+    render_offline_banner()
     completeness_banner()
     st.write(
         "Describe an AI or automation use case in free text. "
         "The agent extracts what it can, asks only for what is missing, "
         "and scores Value, Feasibility, Risk, and Readiness."
     )
+    if offline_mode_active():
+        st.caption(
+            "Tip: after extraction, review and edit the answers — offline mode "
+            "relies on keywords and you can correct anything before scoring."
+        )
 
     text = st.text_area(
         "Use-case description",
@@ -304,6 +360,7 @@ def stage_followup() -> None:
     if st.session_state.pop("_clear_followup_reply", False):
         st.session_state.followup_reply = ""
     st.title("Follow-up questions")
+    render_offline_banner()
     completeness_banner()
     a = answers()
     render_completeness_meter(a)
@@ -395,9 +452,14 @@ def stage_followup() -> None:
 
 def stage_results() -> None:
     st.title("Use-case score")
+    render_offline_banner()
     completeness_banner()
     a = answers()
     render_completeness_meter(a, allow_score_anyway=False)
+    if offline_mode_active():
+        st.caption(
+            "You can **Refine answers** to edit extracted fields, then **Score again**."
+        )
 
     score = st.session_state.score
     if score is None:
