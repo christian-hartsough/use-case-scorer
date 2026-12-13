@@ -33,6 +33,7 @@ use-case-scorer/
 ├── models.py        # Pydantic models and question catalog
 ├── prompts.py       # System/user prompts
 ├── llm.py           # OpenAI / Anthropic provider helpers
+├── tests/           # Offline extractor/scorer + AppTest
 ├── requirements.txt
 └── README.md
 ```
@@ -98,9 +99,28 @@ streamlit run app.py
 
 Then open the URL Streamlit prints (usually `http://localhost:8501`).
 
-### Offline smoke path (no API key)
+### Offline mode (no API key)
 
-In the sidebar, enable **Use offline heuristic scorer (no API)**. Extraction uses lightweight keyword/regex heuristics (hours, headcount, frequency, named systems, outcomes, leadership cues) plus the process summary; you can correct answers in the editor and score with the deterministic heuristic. Full LLM extraction/follow-ups still need a real key.
+In the sidebar, enable **Use offline heuristic scorer (no API)**. The UI shows a clear banner:
+
+> Offline estimate: keyword-based, not AI. Add an API key for a full analysis.
+
+**How it works**
+
+1. **Keyword extraction** fills Value / Feasibility / Risk / Readiness fields when the text supports them — hours and headcount, frequency, named systems, outcomes, \$/savings/revenue, data quality (clean/messy/siloed/spreadsheets), process clarity (documented/ad hoc), sensitive/regulated data (PII, PHI, HIPAA, GDPR, SOX, confidential, customer/financial data), mistake impact, compliance/audit/legal, change resistance/training, skills/tools, owner, leadership, timeline.
+2. **Quality-aware scoring** blends completeness (how many questions were answered) with signals in those answers (e.g. high hours × headcount raises Value; named blockers lower Feasibility; sensitive data without mitigation lowers the safer Risk score; owner + sponsor + urgency raise Readiness). Thin input still caps the score. Each category exposes a **confidence** = fraction of its questions answered; reasoning and citations name the phrases that drove the score.
+3. **Recommendations**: sparse forms get **Needs more discovery**. **High risk – pause** is reserved for cases where risk fields actually show danger — not merely a thin form. Risk polarity remains **higher = safer**.
+4. **Edit and re-score**: extracted answers are editable; offline mode calls this out so you can correct keyword misses before scoring again.
+
+Full LLM extraction/follow-ups still need a real API key.
+
+### Tests
+
+```bash
+python -m pytest tests/ -q
+```
+
+Covers offline extraction rules, quality-aware scoring / recommendation logic, and a Streamlit `AppTest` offline flow (describe → extract → score).
 
 ## Scoring output
 
@@ -109,6 +129,7 @@ Each category returns:
 - integer score **1–5**
 - short reasoning
 - **cited support** from user input (or `not provided`)
+- optional **confidence** (offline heuristic: share of category questions answered)
 
 Plus:
 
